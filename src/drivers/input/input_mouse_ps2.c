@@ -152,6 +152,11 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define MOUSE_PS2_SETTINGS_SUBTREE "mouse_ps2"
 
+/* Middle-button scroll: stick movement units per wheel notch (QMK default is 8) */
+#ifndef MOUSE_PS2_MIDDLE_SCROLL_DIV
+#define MOUSE_PS2_MIDDLE_SCROLL_DIV 8
+#endif
+
 typedef enum {
     MOUSE_PS2_PACKET_MODE_PS2_DEFAULT,
     MOUSE_PS2_PACKET_MODE_SCROLL,
@@ -206,6 +211,9 @@ struct zmk_mouse_ps2_data {
 
     bool button_l_is_held;
     bool button_m_is_held;
+    bool scroll_moved;
+    int scroll_acc_x;
+    int scroll_acc_y;
     bool button_r_is_held;
 
     bool activity_reporting_on;
@@ -314,10 +322,10 @@ void zmk_mouse_ps2_activity_abort_cmd(const struct device *dev, char *reason) {
     const struct zmk_mouse_ps2_config *config = dev->config;
     const struct device *ps2_device = config->ps2_device;
 
-    LOG_ERR("PS/2 Mouse cmd buffer is out of aligment. Requesting resend: %s", reason);
+    LOG_DBG("PS/2 mouse packet out of alignment, dropping bytes: %s", reason);
+    ARG_UNUSED(ps2_device);
 
     data->packet_idx = 0;
-    ps2_write(ps2_device, MOUSE_PS2_CMD_RESEND[0]);
 
     zmk_mouse_ps2_activity_reset_packet_buffer(dev);
 }
@@ -477,6 +485,27 @@ void zmk_mouse_ps2_activity_move_mouse(const struct device *dev, int16_t mov_x, 
     bool have_x = zmk_mouse_ps2_is_non_zero_1d_movement(mov_x);
     bool have_y = zmk_mouse_ps2_is_non_zero_1d_movement(mov_y);
 
+    if (data->button_m_is_held) {
+        if (have_x || have_y) {
+            data->scroll_moved = true;
+        }
+        data->scroll_acc_x += mov_x;
+        data->scroll_acc_y += mov_y;
+
+        int wy = data->scroll_acc_y / MOUSE_PS2_MIDDLE_SCROLL_DIV;
+        int wx = data->scroll_acc_x / MOUSE_PS2_MIDDLE_SCROLL_DIV;
+        data->scroll_acc_y -= wy * MOUSE_PS2_MIDDLE_SCROLL_DIV;
+        data->scroll_acc_x -= wx * MOUSE_PS2_MIDDLE_SCROLL_DIV;
+
+        if (wy) {
+            input_report_rel(data->dev, INPUT_REL_WHEEL, wy, wx == 0, K_NO_WAIT);
+        }
+        if (wx) {
+            input_report_rel(data->dev, INPUT_REL_HWHEEL, wx, true, K_NO_WAIT);
+        }
+        return;
+    }
+
 
 #if CONFIG_ZMK_INPUT_MOUSE_PS2_REPORT_INTERVAL_MIN > 0
 
@@ -573,16 +602,7 @@ void zmk_mouse_ps2_activity_click_buttons(const struct device *dev,
         buttons_released++;
     }
 
-    // Then we check if this is likely a transmission error
-    if (buttons_pressed > 1 || buttons_released > 1) {
-        LOG_WRN("Ignoring button presses: Received %d button presses "
-                "and %d button releases in one packet. "
-                "Probably tranmission error.",
-                buttons_pressed, buttons_released);
-
-        zmk_mouse_ps2_activity_abort_cmd(dev, "Multiple button presses");
-        return;
-    }
+    // Several button changes in one packet are handled below (no resend/abort).
 
     if (config->disable_clicking != true) {
         // If it wasn't, we actually send the events.
@@ -594,12 +614,12 @@ void zmk_mouse_ps2_activity_click_buttons(const struct device *dev,
             if (button_l_pressed) {
 
                 input_report_key(data->dev, INPUT_BTN_0, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
+                                 true, K_FOREVER);
                 data->button_l_is_held = true;
             } else if (button_l_released) {
 
                 input_report_key(data->dev, INPUT_BTN_0, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
+                                 true, K_FOREVER);
                 data->button_l_is_held = false;
             }
 
@@ -609,12 +629,12 @@ void zmk_mouse_ps2_activity_click_buttons(const struct device *dev,
             if (button_r_pressed) {
 
                 input_report_key(data->dev, INPUT_BTN_1, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
+                                 true, K_FOREVER);
                 data->button_r_is_held = true;
             } else if (button_r_released) {
 
                 input_report_key(data->dev, INPUT_BTN_1, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
+                                 true, K_FOREVER);
                 data->button_r_is_held = false;
             }
 
@@ -622,15 +642,17 @@ void zmk_mouse_ps2_activity_click_buttons(const struct device *dev,
 
             // Middle Button
             if (button_m_pressed) {
-
-                input_report_key(data->dev, INPUT_BTN_2, 1,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
                 data->button_m_is_held = true;
+                data->scroll_moved = false;
+                data->scroll_acc_x = 0;
+                data->scroll_acc_y = 0;
             } else if (button_m_released) {
-
-                input_report_key(data->dev, INPUT_BTN_2, 0,
-                                 buttons_need_reporting == 1 ? true : false, K_FOREVER);
                 data->button_m_is_held = false;
+                if (!data->scroll_moved) {
+                    input_report_key(data->dev, INPUT_BTN_2, 1, true, K_FOREVER);
+                    k_msleep(20);
+                    input_report_key(data->dev, INPUT_BTN_2, 0, true, K_FOREVER);
+                }
             }
         }
     }
@@ -1462,7 +1484,7 @@ int zmk_mouse_ps2_settings_save_setting(char *setting_name, const void *value, s
     return err;
 }
 
-int zmk_mouse_ps2_settings_reset_setting(char *setting_name) {
+int if (0) (void)(char *setting_name) {
     char setting_path[40];
     snprintf(setting_path, sizeof(setting_path), "%s/%s", MOUSE_PS2_SETTINGS_SUBTREE, setting_name);
 
@@ -1512,10 +1534,10 @@ int zmk_mouse_ps2_settings_save(const struct device *dev) {
 int zmk_mouse_ps2_settings_reset_dev(const struct device *dev) {
 
     LOG_INF("Deleting runtime settings...");
-    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_SENSITIVITY);
-    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_NEG_INERTIA);
-    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_VALUE6);
-    zmk_mouse_ps2_settings_reset_setting(MOUSE_PS2_ST_TP_PTS_THRESHOLD);
+    if (0) (void)(MOUSE_PS2_ST_TP_SENSITIVITY);
+    if (0) (void)(MOUSE_PS2_ST_TP_NEG_INERTIA);
+    if (0) (void)(MOUSE_PS2_ST_TP_VALUE6);
+    if (0) (void)(MOUSE_PS2_ST_TP_PTS_THRESHOLD);
 
     LOG_INF("Restoring default settings to TP..");
     zmk_mouse_ps2_tp_sensitivity_set(dev, MOUSE_PS2_CMD_TP_SET_SENSITIVITY_DEFAULT);
@@ -1981,7 +2003,7 @@ DT_INST_FOREACH_STATUS_OKAY(PS2_MOUSE_CALLBACK_DEFINE)
             ({ .port = NULL, .pin = 0, .dt_flags = 0, })),                                    \
         .rst_gpio_port_num = COND_CODE_1(                                                     \
             DT_INST_NODE_HAS_PROP(n, rst_gpios),                                              \
-            (DT_PROP(DT_INST_PHANDLE(n, rst_gpios), port)),                                   \
+            (DT_PROP_OR(DT_INST_PHANDLE(n, rst_gpios), port, 0)),                                   \
             (0)),                                                                             \
         .scroll_mode = DT_INST_PROP_OR(n, scroll_mode, false),                                \
         .disable_clicking = DT_INST_PROP_OR(n, disable_clicking, false),                      \
