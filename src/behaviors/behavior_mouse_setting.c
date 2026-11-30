@@ -22,6 +22,10 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
         return zmk_mouse_ps2_settings_log();
     case MS_RESET:
         return zmk_mouse_ps2_settings_reset();
+    case MS_TP_RESTART:
+        return zmk_mouse_ps2_restart();
+    case MS_TP_TOGGLE:
+        return zmk_mouse_ps2_toggle();
     case MS_TP_SENSITIVITY_INCR:
         return zmk_mouse_ps2_tp_sensitivity_change(INCREMENT_TP_SENSITIVITY);
     case MS_TP_SENSITIVITY_DECR:

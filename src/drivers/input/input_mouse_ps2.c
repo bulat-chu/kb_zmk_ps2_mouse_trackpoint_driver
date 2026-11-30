@@ -1713,6 +1713,132 @@ static void zmk_mouse_ps2_init_thread(int dev_ptr, int unused);
 int zmk_mouse_ps2_init_power_on_reset(const struct device *dev);
 int zmk_mouse_ps2_init_wait_for_mouse(const struct device *dev);
 
+/*
+ * Restart the TrackPoint: Power-On-Reset through the RST line (the controller calibrates its
+ * zero point again, which removes stick drift) and enable data reporting again, like at boot.
+ * Runs in its own thread because the reset blocks for several hundred milliseconds.
+ * Keep the stick untouched while it runs.
+ */
+static K_THREAD_STACK_DEFINE(zmk_mouse_ps2_restart_stack, MOUSE_PS2_THREAD_STACK_SIZE);
+static struct k_thread zmk_mouse_ps2_restart_thread_data;
+static bool zmk_mouse_ps2_restart_started;
+
+static void zmk_mouse_ps2_restart_thread(void *dev_ptr, void *p2, void *p3) {
+    const struct device *dev = dev_ptr;
+
+    LOG_INF("Restarting TrackPoint");
+    zmk_mouse_ps2_activity_reporting_disable(dev);
+    zmk_mouse_ps2_init_power_on_reset(dev);
+    zmk_mouse_ps2_activity_reset_packet_buffer(dev);
+
+    /* After the reset the controller runs its self-test and ignores commands for a while
+     * (ps2_gpio reports "scl timeout"). Wait, then retry enabling data reporting. */
+    k_sleep(K_MSEC(700));
+
+    int err = -EIO;
+    for (int attempt = 1; attempt <= 10; attempt++) {
+        err = zmk_mouse_ps2_activity_reporting_enable(dev);
+        if (!err) {
+            LOG_INF("TrackPoint restarted (attempt %d)", attempt);
+            return;
+        }
+        LOG_WRN("Re-enable reporting attempt %d failed: %d", attempt, err);
+        k_sleep(K_MSEC(300));
+    }
+    LOG_ERR("Could not re-enable reporting after restart: %d", err);
+}
+
+/*
+ * TrackPoint power state: it is on only if the user has not switched it off (toggle key) AND the
+ * USB host is awake. Off = data reporting disabled and the RST line held asserted (controller in
+ * reset: no data, so it cannot wake the host). On = full restart (Power-On-Reset + re-enable).
+ */
+int zmk_mouse_ps2_restart(void);
+static bool zmk_mouse_ps2_user_off;
+static bool zmk_mouse_ps2_host_asleep;
+static bool zmk_mouse_ps2_is_off;
+
+static int zmk_mouse_ps2_apply_power(void) {
+    const struct device *dev = DEVICE_DT_INST_GET(0);
+    struct zmk_mouse_ps2_data *data = dev->data;
+    const struct zmk_mouse_ps2_config *config = dev->config;
+    const bool want_off = zmk_mouse_ps2_user_off || zmk_mouse_ps2_host_asleep;
+
+    if (want_off == zmk_mouse_ps2_is_off) {
+        return 0;
+    }
+
+    if (!want_off) {
+        int err = zmk_mouse_ps2_restart();
+        if (!err) {
+            zmk_mouse_ps2_is_off = false;
+            LOG_INF("TrackPoint on");
+        }
+        return err;
+    }
+
+    if (zmk_mouse_ps2_restart_started &&
+        k_thread_join(&zmk_mouse_ps2_restart_thread_data, K_NO_WAIT) != 0) {
+        return -EBUSY;
+    }
+
+    zmk_mouse_ps2_activity_reporting_disable(dev);
+
+    if (config->rst_gpio.port != NULL) {
+        if (data->rst_gpio.port == NULL) {
+            data->rst_gpio = config->rst_gpio;
+            data->rst_gpio.dt_flags = 0;
+        }
+        /* HIGH (without devicetree flags) asserts the reset, same as the Power-On-Reset */
+        gpio_pin_configure_dt(&data->rst_gpio, GPIO_OUTPUT_HIGH);
+    }
+
+    zmk_mouse_ps2_activity_reset_packet_buffer(dev);
+    zmk_mouse_ps2_is_off = true;
+    LOG_INF("TrackPoint off");
+    return 0;
+}
+
+static void zmk_mouse_ps2_power_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(zmk_mouse_ps2_power_work, zmk_mouse_ps2_power_work_handler);
+
+static void zmk_mouse_ps2_power_work_handler(struct k_work *work) {
+    if (zmk_mouse_ps2_apply_power() == -EBUSY) {
+        /* a restart is still running: try again shortly */
+        k_work_schedule(&zmk_mouse_ps2_power_work, K_MSEC(500));
+    }
+}
+
+int zmk_mouse_ps2_toggle(void) {
+    zmk_mouse_ps2_user_off = !zmk_mouse_ps2_user_off;
+    k_work_schedule(&zmk_mouse_ps2_power_work, K_NO_WAIT);
+    return 0;
+}
+
+int zmk_mouse_ps2_set_host_asleep(bool asleep) {
+    if (asleep != zmk_mouse_ps2_host_asleep) {
+        zmk_mouse_ps2_host_asleep = asleep;
+        k_work_schedule(&zmk_mouse_ps2_power_work, K_NO_WAIT);
+    }
+    return 0;
+}
+
+int zmk_mouse_ps2_restart(void) {
+    const struct device *dev = DEVICE_DT_INST_GET(0);
+
+    if (zmk_mouse_ps2_restart_started &&
+        k_thread_join(&zmk_mouse_ps2_restart_thread_data, K_NO_WAIT) != 0) {
+        return -EBUSY;
+    }
+    zmk_mouse_ps2_restart_started = true;
+
+    k_thread_create(&zmk_mouse_ps2_restart_thread_data, zmk_mouse_ps2_restart_stack,
+                    K_THREAD_STACK_SIZEOF(zmk_mouse_ps2_restart_stack),
+                    zmk_mouse_ps2_restart_thread, (void *)dev, NULL, NULL,
+                    K_PRIO_COOP(MOUSE_PS2_THREAD_PRIORITY), 0, K_NO_WAIT);
+    return 0;
+}
+
 static int zmk_mouse_ps2_init(const struct device *dev) {
     struct zmk_mouse_ps2_data *data = dev->data;
     // const struct zmk_mouse_ps2_config *config = dev->config;
